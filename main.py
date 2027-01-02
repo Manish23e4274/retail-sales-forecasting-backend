@@ -1,5 +1,6 @@
 # --- 1. BRING IN OUR TOOLS ---
 import io
+import numpy as np
 import pandas as pd
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -8,6 +9,7 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -34,6 +36,61 @@ def home():
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+def build_models(n_train_rows: int) -> dict:
+    numeric_features = ["month", "day_of_week", "is_weekend", "yesterday_sales", "last_week_avg"]
+    categorical_features = ["store"]
+
+    linear_preprocess = ColumnTransformer(
+        transformers=[
+            (
+                "num",
+                Pipeline([
+                    ("imputer", SimpleImputer(strategy="median")),
+                    ("scaler", StandardScaler()),
+                ]),
+                numeric_features,
+            ),
+            (
+                "cat",
+                OneHotEncoder(handle_unknown="ignore"),
+                categorical_features,
+            ),
+        ]
+    )
+
+    tree_preprocess = ColumnTransformer(
+        transformers=[
+            ("cat", OneHotEncoder(handle_unknown="ignore"), categorical_features),
+        ],
+        remainder="passthrough",
+    )
+
+    n_neighbors = max(1, min(5, n_train_rows))
+
+    return {
+        "Linear Regression": Pipeline([
+            ("prep", linear_preprocess),
+            ("model", LinearRegression()),
+        ]),
+        "k-NN": Pipeline([
+            ("prep", linear_preprocess),
+            ("model", KNeighborsRegressor(n_neighbors=n_neighbors)),
+        ]),
+        "Decision Tree": Pipeline([
+            ("prep", tree_preprocess),
+            ("model", DecisionTreeRegressor(random_state=42)),
+        ]),
+        "Random Forest": Pipeline([
+            ("prep", tree_preprocess),
+            ("model", RandomForestRegressor(n_estimators=50, random_state=42)),
+        ]),
+        "XGBoost": Pipeline([
+            ("prep", tree_preprocess),
+            ("model", XGBRegressor(n_estimators=50, random_state=42)),
+        ]),
+    }
 
 
 @app.post("/forecast")
@@ -90,12 +147,13 @@ async def forecast_sales(file: UploadFile = File(...)):
             detail="Not enough usable rows after cleaning (need at least 10 valid rows).",
         )
 
-    numeric_features = ["month", "day_of_week", "is_weekend", "yesterday_sales", "last_week_avg"]
     categorical_features = ["store"]
+    numeric_features = ["month", "day_of_week", "is_weekend", "yesterday_sales", "last_week_avg"]
     clues = categorical_features + numeric_features
 
     X = table[clues]
     y = table[target_col]
+    dates = table["date"]
 
     split_point = int(len(table) * 0.70)
     if split_point < 1 or split_point >= len(table):
@@ -104,56 +162,39 @@ async def forecast_sales(file: UploadFile = File(...)):
     X_study, y_study = X.iloc[:split_point], y.iloc[:split_point]
     X_exam, y_exam = X.iloc[split_point:], y.iloc[split_point:]
 
-    # Preprocessing specifically for scale- & encoding-sensitive models (LR, k-NN)
-    linear_preprocess = ColumnTransformer(
-        transformers=[
-            (
-                "num",
-                Pipeline([
-                    ("imputer", SimpleImputer(strategy="median")),
-                    ("scaler", StandardScaler()),
-                ]),
-                numeric_features,
-            ),
-            (
-                "cat",
-                OneHotEncoder(handle_unknown="ignore"),
-                categorical_features,
-            ),
-        ]
-    )
+    train_start = dates.iloc[0].strftime("%Y-%m-%d")
+    train_end = dates.iloc[split_point - 1].strftime("%Y-%m-%d")
+    exam_start = dates.iloc[split_point].strftime("%Y-%m-%d")
+    exam_end = dates.iloc[-1].strftime("%Y-%m-%d")
 
-    tree_preprocess = ColumnTransformer(
-        transformers=[
-            ("cat", OneHotEncoder(handle_unknown="ignore"), categorical_features),
-        ],
-        remainder="passthrough",
-    )
+    # Step G: Rolling-origin / expanding-window time-series CV (up to 4 folds)
+    n_splits = min(4, max(2, len(X_study) // 20))
+    tscv = TimeSeriesSplit(n_splits=n_splits)
 
-    # Step G: Train, grade, and rank the 5 models
-    models = {
-        "Linear Regression": Pipeline([
-            ("prep", linear_preprocess),
-            ("model", LinearRegression()),
-        ]),
-        "k-NN": Pipeline([
-            ("prep", linear_preprocess),
-            ("model", KNeighborsRegressor(n_neighbors=min(5, len(X_study)))),
-        ]),
-        "Decision Tree": Pipeline([
-            ("prep", tree_preprocess),
-            ("model", DecisionTreeRegressor(random_state=42)),
-        ]),
-        "Random Forest": Pipeline([
-            ("prep", tree_preprocess),
-            ("model", RandomForestRegressor(n_estimators=50, random_state=42)),
-        ]),
-        "XGBoost": Pipeline([
-            ("prep", tree_preprocess),
-            ("model", XGBRegressor(n_estimators=50, random_state=42)),
-        ]),
-    }
+    cv_summary = {}
+    models_for_cv = build_models(max(1, len(X_study) // (n_splits + 1)))
+    for name, model in models_for_cv.items():
+        fold_mae, fold_rmse, fold_r2 = [], [], []
+        for tr_idx, va_idx in tscv.split(X_study):
+            model.fit(X_study.iloc[tr_idx], y_study.iloc[tr_idx])
+            preds = model.predict(X_study.iloc[va_idx])
+            fold_mae.append(mean_absolute_error(y_study.iloc[va_idx], preds))
+            fold_rmse.append(root_mean_squared_error(y_study.iloc[va_idx], preds))
+            if len(va_idx) >= 2 and np.var(y_study.iloc[va_idx]) > 0:
+                fold_r2.append(r2_score(y_study.iloc[va_idx], preds))
 
+        cv_summary[name] = {
+            "folds": n_splits,
+            "mae_mean": round(float(np.mean(fold_mae)), 2),
+            "mae_std": round(float(np.std(fold_mae)), 2),
+            "rmse_mean": round(float(np.mean(fold_rmse)), 2),
+            "rmse_std": round(float(np.std(fold_rmse)), 2),
+            "r2_mean": round(float(np.mean(fold_r2)), 4) if fold_r2 else None,
+            "r2_std": round(float(np.std(fold_r2)), 4) if fold_r2 else None,
+        }
+
+    # Step H: Train, grade, and rank the 5 models on the 70/30 chronological split
+    models = build_models(len(X_study))
     leaderboard = []
     best_model = None
     best_model_name = ""
@@ -172,6 +213,7 @@ async def forecast_sales(file: UploadFile = File(...)):
             "mae": mae,
             "rmse": rmse,
             "r2": r2,
+            "cv": cv_summary[name],
             "is_winner": False,
         })
 
@@ -189,6 +231,11 @@ async def forecast_sales(file: UploadFile = File(...)):
         "total_rows_used": len(table),
         "study_rows": len(X_study),
         "exam_rows": len(X_exam),
+        "date_ranges": {
+            "study": f"{train_start} to {train_end}",
+            "exam": f"{exam_start} to {exam_end}",
+        },
+        "cv_folds": n_splits,
         "winning_model": best_model_name,
         "next_sales_forecast": next_sales_prediction,
         "leaderboard": leaderboard,
