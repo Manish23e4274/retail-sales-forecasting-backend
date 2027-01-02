@@ -19,7 +19,6 @@ from xgboost import XGBRegressor
 
 app = FastAPI(title="Retail Sales Forecasting API")
 
-# Allow requests from apps/browsers without CORS blocks
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -48,7 +47,6 @@ class NaiveLag1Regressor(BaseEstimator, RegressorMixin):
             return pd.to_numeric(X[self.fallback_col], errors="coerce").fillna(self.mean_value_).to_numpy()
         arr = np.asarray(X)
         if arr.ndim == 2 and arr.shape[1] >= 4:
-            # Matches numeric_features order: [month, day_of_week, is_weekend, yesterday_sales, ...]
             return arr[:, 3]
         return np.full(len(arr), self.mean_value_)
 
@@ -121,7 +119,6 @@ def build_models(n_train_rows: int) -> dict:
 
 @app.post("/forecast")
 async def forecast_sales(file: UploadFile = File(...)):
-    # Step A: Read uploaded CSV safely
     contents = await file.read()
     if not contents:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
@@ -131,13 +128,11 @@ async def forecast_sales(file: UploadFile = File(...)):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not read CSV file: {exc}")
 
-    # Step B: Normalize column names
     table.columns = [str(col).strip().lower() for col in table.columns]
 
     if "date" not in table.columns:
         raise HTTPException(status_code=400, detail="CSV must include a 'date' column.")
 
-    # Step C: Pick the sales column
     for candidate in ("weekly_sales", "amount", "sales"):
         if candidate in table.columns:
             target_col = candidate
@@ -148,7 +143,6 @@ async def forecast_sales(file: UploadFile = File(...)):
             detail="CSV must include 'weekly_sales', 'amount', or 'sales'.",
         )
 
-    # Step D: Clean dates, numbers, and sort chronologically
     table["date"] = pd.to_datetime(table["date"], dayfirst=True, errors="coerce")
     table[target_col] = pd.to_numeric(table[target_col], errors="coerce")
     table = table.dropna(subset=["date", target_col]).sort_values("date").reset_index(drop=True)
@@ -157,7 +151,6 @@ async def forecast_sales(file: UploadFile = File(...)):
         table["store"] = 1
     table["store"] = table["store"].fillna(1).astype(str)
 
-    # Step E: Build calendar, lag, and rolling features (no future peeking)
     table["month"] = table["date"].dt.month
     table["day_of_week"] = table["date"].dt.dayofweek
     table["is_weekend"] = (table["day_of_week"] >= 5).astype(int)
@@ -166,7 +159,6 @@ async def forecast_sales(file: UploadFile = File(...)):
 
     table = table.dropna().reset_index(drop=True)
 
-    # Step F: Guard against tiny CSVs that leave no train/exam rows
     if len(table) < 10:
         raise HTTPException(
             status_code=400,
@@ -193,7 +185,6 @@ async def forecast_sales(file: UploadFile = File(...)):
     exam_start = dates.iloc[split_point].strftime("%Y-%m-%d")
     exam_end = dates.iloc[-1].strftime("%Y-%m-%d")
 
-    # Step G: Rolling-origin / expanding-window time-series CV (up to 4 folds)
     n_splits = min(4, max(2, len(X_study) // 20))
     tscv = TimeSeriesSplit(n_splits=n_splits)
 
@@ -219,7 +210,6 @@ async def forecast_sales(file: UploadFile = File(...)):
             "r2_std": round(float(np.std(fold_r2)), 4) if fold_r2 else None,
         }
 
-    # Step H: Train, grade, and rank all 6 entries on the 70/30 chronological split
     models = build_models(len(X_study))
     leaderboard = []
     best_model = None
@@ -254,6 +244,43 @@ async def forecast_sales(file: UploadFile = File(...)):
 
     next_sales_prediction = round(float(best_model.predict(X.iloc[[-1]])[0]), 2)
 
+    # Step 6: Recursive 7-step forecast trajectory
+    horizon = 7
+    step_days = 7
+    if len(dates) >= 2:
+        median_gap = int(dates.diff().dt.days.dropna().median())
+        if 1 <= median_gap <= 3:
+            step_days = 1
+
+    forecast_series = []
+    sim_row = X.iloc[[-1]].copy()
+    last_date = dates.iloc[-1]
+    recent_sales = list(y.tail(7).astype(float))
+
+    for step in range(1, horizon + 1):
+        pred = float(best_model.predict(sim_row)[0])
+        pred_rounded = round(pred, 2)
+        next_date = last_date + pd.Timedelta(days=step_days * step)
+
+        forecast_series.append({
+            "step": step,
+            "date": next_date.strftime("%Y-%m-%d"),
+            "forecast": pred_rounded,
+        })
+
+        recent_sales.append(pred)
+        recent_sales = recent_sales[-7:]
+        if "yesterday_sales" in sim_row.columns:
+            sim_row["yesterday_sales"] = pred
+        if "last_week_avg" in sim_row.columns:
+            sim_row["last_week_avg"] = float(np.mean(recent_sales))
+        if "month" in sim_row.columns:
+            sim_row["month"] = next_date.month
+        if "day_of_week" in sim_row.columns:
+            sim_row["day_of_week"] = next_date.dayofweek
+        if "is_weekend" in sim_row.columns:
+            sim_row["is_weekend"] = int(next_date.dayofweek >= 5)
+
     return {
         "total_rows_used": len(table),
         "study_rows": len(X_study),
@@ -265,5 +292,6 @@ async def forecast_sales(file: UploadFile = File(...)):
         "cv_folds": n_splits,
         "winning_model": best_model_name,
         "next_sales_forecast": next_sales_prediction,
+        "forecast_series": forecast_series,
         "leaderboard": leaderboard,
     }
