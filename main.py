@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.impute import SimpleImputer
@@ -26,6 +27,30 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+class NaiveLag1Regressor(BaseEstimator, RegressorMixin):
+    """Trivial baseline: predicts the prior observed sales value (yesterday_sales)."""
+
+    def __init__(self, fallback_col: str = "yesterday_sales"):
+        self.fallback_col = fallback_col
+        self.mean_value_: float = 0.0
+
+    def fit(self, X, y):
+        if hasattr(y, "mean"):
+            self.mean_value_ = float(y.mean())
+        else:
+            self.mean_value_ = float(np.mean(y))
+        return self
+
+    def predict(self, X):
+        if isinstance(X, pd.DataFrame) and self.fallback_col in X.columns:
+            return pd.to_numeric(X[self.fallback_col], errors="coerce").fillna(self.mean_value_).to_numpy()
+        arr = np.asarray(X)
+        if arr.ndim == 2 and arr.shape[1] >= 4:
+            # Matches numeric_features order: [month, day_of_week, is_weekend, yesterday_sales, ...]
+            return arr[:, 3]
+        return np.full(len(arr), self.mean_value_)
 
 
 @app.get("/")
@@ -70,6 +95,7 @@ def build_models(n_train_rows: int) -> dict:
     n_neighbors = max(1, min(5, n_train_rows))
 
     return {
+        "Naive Baseline (Lag-1)": NaiveLag1Regressor(fallback_col="yesterday_sales"),
         "Linear Regression": Pipeline([
             ("prep", linear_preprocess),
             ("model", LinearRegression()),
@@ -193,7 +219,7 @@ async def forecast_sales(file: UploadFile = File(...)):
             "r2_std": round(float(np.std(fold_r2)), 4) if fold_r2 else None,
         }
 
-    # Step H: Train, grade, and rank the 5 models on the 70/30 chronological split
+    # Step H: Train, grade, and rank all 6 entries on the 70/30 chronological split
     models = build_models(len(X_study))
     leaderboard = []
     best_model = None
@@ -210,6 +236,7 @@ async def forecast_sales(file: UploadFile = File(...)):
 
         leaderboard.append({
             "model": name,
+            "is_baseline": name.startswith("Naive Baseline"),
             "mae": mae,
             "rmse": rmse,
             "r2": r2,
