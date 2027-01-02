@@ -3,12 +3,14 @@ import io
 import pandas as pd
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-
-# 5 Machine Learning models for regression (predicting numbers)
+from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
 from sklearn.neighbors import KNeighborsRegressor
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.tree import DecisionTreeRegressor
 from xgboost import XGBRegressor
 
@@ -70,6 +72,7 @@ async def forecast_sales(file: UploadFile = File(...)):
 
     if "store" not in table.columns:
         table["store"] = 1
+    table["store"] = table["store"].fillna(1).astype(str)
 
     # Step E: Build calendar, lag, and rolling features (no future peeking)
     table["month"] = table["date"].dt.month
@@ -87,7 +90,10 @@ async def forecast_sales(file: UploadFile = File(...)):
             detail="Not enough usable rows after cleaning (need at least 10 valid rows).",
         )
 
-    clues = ["store", "month", "day_of_week", "is_weekend", "yesterday_sales", "last_week_avg"]
+    numeric_features = ["month", "day_of_week", "is_weekend", "yesterday_sales", "last_week_avg"]
+    categorical_features = ["store"]
+    clues = categorical_features + numeric_features
+
     X = table[clues]
     y = table[target_col]
 
@@ -98,13 +104,54 @@ async def forecast_sales(file: UploadFile = File(...)):
     X_study, y_study = X.iloc[:split_point], y.iloc[:split_point]
     X_exam, y_exam = X.iloc[split_point:], y.iloc[split_point:]
 
+    # Preprocessing specifically for scale- & encoding-sensitive models (LR, k-NN)
+    linear_preprocess = ColumnTransformer(
+        transformers=[
+            (
+                "num",
+                Pipeline([
+                    ("imputer", SimpleImputer(strategy="median")),
+                    ("scaler", StandardScaler()),
+                ]),
+                numeric_features,
+            ),
+            (
+                "cat",
+                OneHotEncoder(handle_unknown="ignore"),
+                categorical_features,
+            ),
+        ]
+    )
+
+    tree_preprocess = ColumnTransformer(
+        transformers=[
+            ("cat", OneHotEncoder(handle_unknown="ignore"), categorical_features),
+        ],
+        remainder="passthrough",
+    )
+
     # Step G: Train, grade, and rank the 5 models
     models = {
-        "Linear Regression": LinearRegression(),
-        "Decision Tree": DecisionTreeRegressor(random_state=42),
-        "Random Forest": RandomForestRegressor(n_estimators=50, random_state=42),
-        "XGBoost": XGBRegressor(n_estimators=50, random_state=42),
-        "k-NN": KNeighborsRegressor(n_neighbors=min(5, len(X_study))),
+        "Linear Regression": Pipeline([
+            ("prep", linear_preprocess),
+            ("model", LinearRegression()),
+        ]),
+        "k-NN": Pipeline([
+            ("prep", linear_preprocess),
+            ("model", KNeighborsRegressor(n_neighbors=min(5, len(X_study)))),
+        ]),
+        "Decision Tree": Pipeline([
+            ("prep", tree_preprocess),
+            ("model", DecisionTreeRegressor(random_state=42)),
+        ]),
+        "Random Forest": Pipeline([
+            ("prep", tree_preprocess),
+            ("model", RandomForestRegressor(n_estimators=50, random_state=42)),
+        ]),
+        "XGBoost": Pipeline([
+            ("prep", tree_preprocess),
+            ("model", XGBRegressor(n_estimators=50, random_state=42)),
+        ]),
     }
 
     leaderboard = []
@@ -146,4 +193,3 @@ async def forecast_sales(file: UploadFile = File(...)):
         "next_sales_forecast": next_sales_prediction,
         "leaderboard": leaderboard,
     }
-        
